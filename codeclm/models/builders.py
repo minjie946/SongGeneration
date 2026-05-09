@@ -22,19 +22,23 @@ from codeclm.modules.conditioners import (
 )
 
 
-def get_audio_tokenizer_model(checkpoint_path: str, cfg: omegaconf.DictConfig):
-    from codeclm.tokenizer.audio_tokenizer import AudioTokenizer
+def get_audio_tokenizer_model(checkpoint_path: str, cfg: omegaconf.DictConfig, device: tp.Optional[torch.device] = None):
     """Instantiate a compression model."""
+    from codeclm.tokenizer.audio_tokenizer import AudioTokenizer
+    from codeclm.utils.torch_device import get_preferred_inference_device
+    if device is None:
+        device = get_preferred_inference_device()
+    dev_s = str(device)
     if checkpoint_path is None:
         return None
     if checkpoint_path.startswith('//pretrained/'):
         name = checkpoint_path.split('/', 3)[-1]
-        return AudioTokenizer.get_pretrained(name, cfg.vae_config, cfg.vae_model, 'cuda', mode=cfg.mode)
+        return AudioTokenizer.get_pretrained(name, cfg.vae_config, cfg.vae_model, device, mode=cfg.mode, tango_device=dev_s)
     elif checkpoint_path == "":
         return None
     else:
         name = checkpoint_path
-        return AudioTokenizer.get_pretrained(name, cfg.vae_config, cfg.vae_model, 'cuda', mode=cfg.mode)
+        return AudioTokenizer.get_pretrained(name, cfg.vae_config, cfg.vae_model, device, mode=cfg.mode, tango_device=dev_s)
     
 
 def get_audio_tokenizer_model_cpu(checkpoint_path: str, cfg: omegaconf.DictConfig):

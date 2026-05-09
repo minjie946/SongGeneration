@@ -1,5 +1,11 @@
 import json
 import torch
+from codeclm.utils.torch_device import (
+    as_torch_device,
+    autocast_diffusion_fp16,
+    autocast_sound2code,
+    empty_cached_mem,
+)
 from tqdm import tqdm
 from model_septoken import PromptCondAudioDiffusion
 from diffusers import DDIMScheduler, DDPMScheduler
@@ -20,6 +26,8 @@ class Separator:
     def __init__(self, dm_model_path='demucs/ckpt/htdemucs.pth', dm_config_path='demucs/ckpt/htdemucs.yaml', gpu_id=0) -> None:
         if torch.cuda.is_available() and gpu_id < torch.cuda.device_count():
             self.device = torch.device(f"cuda:{gpu_id}")
+        elif getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available():
+            self.device = torch.device("mps")
         else:
             self.device = torch.device("cpu")
         self.demucs_model = self.init_demucs_model(dm_model_path, dm_config_path)
@@ -111,65 +119,61 @@ class Tango:
 
 
     @torch.no_grad()
-    @torch.autocast(device_type="cuda", dtype=torch.float32)
     def sound2code(self, orig_vocal, orig_bgm, batch_size=8):
-        if(orig_vocal.ndim == 2):
-            audios_vocal = orig_vocal.unsqueeze(0).to(self.device)
-        elif(orig_vocal.ndim == 3):
-            audios_vocal = orig_vocal.to(self.device)
-        else:
-            assert orig_vocal.ndim in (2,3), orig_vocal.shape
-        
-        if(orig_bgm.ndim == 2):
-            audios_bgm = orig_bgm.unsqueeze(0).to(self.device)
-        elif(orig_bgm.ndim == 3):
-            audios_bgm = orig_bgm.to(self.device)
-        else:
-            assert orig_bgm.ndim in (2,3), orig_bgm.shape
+        dev = as_torch_device(self.device)
+        with autocast_sound2code(dev):
+            if(orig_vocal.ndim == 2):
+                audios_vocal = orig_vocal.unsqueeze(0).to(self.device)
+            elif(orig_vocal.ndim == 3):
+                audios_vocal = orig_vocal.to(self.device)
+            else:
+                assert orig_vocal.ndim in (2,3), orig_vocal.shape
 
-        
-        audios_vocal = self.preprocess_audio(audios_vocal)
-        audios_vocal = audios_vocal.squeeze(0)
-        audios_bgm = self.preprocess_audio(audios_bgm)
-        audios_bgm = audios_bgm.squeeze(0)
-        if audios_vocal.shape[-1] > audios_bgm.shape[-1]:
-            audios_vocal = audios_vocal[:,:audios_bgm.shape[-1]]
-        else:
-            audios_bgm = audios_bgm[:,:audios_vocal.shape[-1]]
+            if(orig_bgm.ndim == 2):
+                audios_bgm = orig_bgm.unsqueeze(0).to(self.device)
+            elif(orig_bgm.ndim == 3):
+                audios_bgm = orig_bgm.to(self.device)
+            else:
+                assert orig_bgm.ndim in (2,3), orig_bgm.shape
 
+            audios_vocal = self.preprocess_audio(audios_vocal)
+            audios_vocal = audios_vocal.squeeze(0)
+            audios_bgm = self.preprocess_audio(audios_bgm)
+            audios_bgm = audios_bgm.squeeze(0)
+            if audios_vocal.shape[-1] > audios_bgm.shape[-1]:
+                audios_vocal = audios_vocal[:,:audios_bgm.shape[-1]]
+            else:
+                audios_bgm = audios_bgm[:,:audios_vocal.shape[-1]]
 
-        orig_length = audios_vocal.shape[-1]
-        min_samples = int(40 * self.sample_rate)
-        # 40秒对应10个token
-        output_len = int(orig_length / float(self.sample_rate) * 25) + 1
+            orig_length = audios_vocal.shape[-1]
+            min_samples = int(40 * self.sample_rate)
+            output_len = int(orig_length / float(self.sample_rate) * 25) + 1
 
-        while(audios_vocal.shape[-1] < min_samples):
+            while(audios_vocal.shape[-1] < min_samples):
+                audios_vocal = torch.cat([audios_vocal, audios_vocal], -1)
+                audios_bgm = torch.cat([audios_bgm, audios_bgm], -1)
+            int_max_len=audios_vocal.shape[-1]//min_samples+1
             audios_vocal = torch.cat([audios_vocal, audios_vocal], -1)
             audios_bgm = torch.cat([audios_bgm, audios_bgm], -1)
-        int_max_len=audios_vocal.shape[-1]//min_samples+1
-        audios_vocal = torch.cat([audios_vocal, audios_vocal], -1)
-        audios_bgm = torch.cat([audios_bgm, audios_bgm], -1)
-        audios_vocal=audios_vocal[:,:int(int_max_len*(min_samples))]
-        audios_bgm=audios_bgm[:,:int(int_max_len*(min_samples))]
-        codes_vocal_list=[]
-        codes_bgm_list=[]
+            audios_vocal=audios_vocal[:,:int(int_max_len*(min_samples))]
+            audios_bgm=audios_bgm[:,:int(int_max_len*(min_samples))]
+            codes_vocal_list=[]
+            codes_bgm_list=[]
 
-    
+            audio_vocal_input = audios_vocal.reshape(2, -1, min_samples).permute(1, 0, 2).reshape(-1, 2, min_samples)
+            audio_bgm_input = audios_bgm.reshape(2, -1, min_samples).permute(1, 0, 2).reshape(-1, 2, min_samples)
 
-        audio_vocal_input = audios_vocal.reshape(2, -1, min_samples).permute(1, 0, 2).reshape(-1, 2, min_samples)
-        audio_bgm_input = audios_bgm.reshape(2, -1, min_samples).permute(1, 0, 2).reshape(-1, 2, min_samples)
+            for audio_inx in range(0, audio_vocal_input.shape[0], batch_size):
+                [codes_vocal,codes_bgm], _, spk_embeds = self.model.fetch_codes_batch((audio_vocal_input[audio_inx:audio_inx+batch_size]), (audio_bgm_input[audio_inx:audio_inx+batch_size]), additional_feats=[],layer_vocal=self.layer_vocal,layer_bgm=self.layer_bgm)
+                codes_vocal_list.append(codes_vocal)
+                codes_bgm_list.append(codes_bgm)
 
-        for audio_inx in range(0, audio_vocal_input.shape[0], batch_size):
-            [codes_vocal,codes_bgm], _, spk_embeds = self.model.fetch_codes_batch((audio_vocal_input[audio_inx:audio_inx+batch_size]), (audio_bgm_input[audio_inx:audio_inx+batch_size]), additional_feats=[],layer_vocal=self.layer_vocal,layer_bgm=self.layer_bgm)
-            codes_vocal_list.append(codes_vocal)
-            codes_bgm_list.append(codes_bgm)
+            codes_vocal = torch.cat(codes_vocal_list, 0).permute(1,0,2).reshape(1, -1)[None]
+            codes_bgm = torch.cat(codes_bgm_list, 0).permute(1,0,2).reshape(1, -1)[None]
+            codes_vocal=codes_vocal[:,:,:output_len]
+            codes_bgm=codes_bgm[:,:,:output_len]
 
-        codes_vocal = torch.cat(codes_vocal_list, 0).permute(1,0,2).reshape(1, -1)[None]
-        codes_bgm = torch.cat(codes_bgm_list, 0).permute(1,0,2).reshape(1, -1)[None]
-        codes_vocal=codes_vocal[:,:,:output_len]
-        codes_bgm=codes_bgm[:,:,:output_len]
-
-        return codes_vocal, codes_bgm
+            return codes_vocal, codes_bgm
 
     @torch.no_grad()
     def code2sound(self, codes, prompt_vocal=None, prompt_bgm=None, duration=40, guidance_scale=1.5, num_steps=20, disable_progress=False, chunked=False, chunk_size=128):
@@ -246,7 +250,7 @@ class Tango:
         latent_length = min_samples
         latent_list = []
         spk_embeds = torch.zeros([1, 32, 1, 32], device=codes_vocal.device)
-        with torch.autocast(device_type="cuda", dtype=torch.float16):
+        with autocast_diffusion_fp16(as_torch_device(self.device)):
             for sinx in range(0, codes_vocal.shape[-1]-hop_samples, hop_samples):
                 codes_vocal_input=codes_vocal[:,:,sinx:sinx+min_samples]
                 codes_bgm_input=codes_bgm[:,:,sinx:sinx+min_samples]
@@ -267,7 +271,7 @@ class Tango:
         min_samples =  int(min_samples * self.sample_rate // 1000 * 40)
         hop_samples = int(hop_samples * self.sample_rate // 1000 * 40)
         ovlp_samples = min_samples - hop_samples
-        torch.cuda.empty_cache()
+        empty_cached_mem(as_torch_device(self.device))
         with torch.no_grad():
             output = None
             for i in range(len(latent_list)):

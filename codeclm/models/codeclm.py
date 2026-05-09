@@ -33,7 +33,8 @@ class CodecLM:
             otherwise, inferred from the training params.
     """
     def __init__(self, name: str, audiotokenizer: AudioTokenizer, lm: LmModel,
-                 max_duration: tp.Optional[float] = None, seperate_tokenizer: AudioTokenizer = None):
+                 max_duration: tp.Optional[float] = None, seperate_tokenizer: AudioTokenizer = None,
+                 device: tp.Optional[torch.device] = None):
         self.name = name
         self.audiotokenizer = audiotokenizer
         if self.audiotokenizer:
@@ -51,7 +52,10 @@ class CodecLM:
         assert max_duration is not None
 
         self.max_duration: float = max_duration
-        self.device = torch.device("cuda")
+        if device is None:
+            from codeclm.utils.torch_device import get_preferred_inference_device
+            device = get_preferred_inference_device()
+        self.device = device
         self.generation_params: dict = {}
         # self.set_generation_params(duration=15)  # 15 seconds by default
         self.set_generation_params(duration=15, extend_stride=self.max_duration // 2)

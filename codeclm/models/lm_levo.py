@@ -225,7 +225,7 @@ class LmModel(StreamingModule):
                     mask = mask.repeat(1, 1, audio_qt_seq.shape[-1])
                     audio_qt_seq[mask] = 16385
                     attr["audio"]['prompt_audio'] = AudioCondition(
-                        wav=audio_qt_seq.long().cuda(), 
+                        wav=audio_qt_seq.long().to(audio_qt_emb.device),
                         length=torch.Tensor([audio_qt_seq.shape[-1]]).long(),
                         sample_rate=[self.cfg.sample_rate],)
                 if 'type_info' in self.condition_provider.conditioners:

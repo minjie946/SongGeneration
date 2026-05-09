@@ -11,11 +11,17 @@ import numpy as np
 from omegaconf import OmegaConf
 from codeclm.models import builders
 import gc
-from codeclm.trainer.codec_song_pl import CodecLM_PL
 from codeclm.models import CodecLM
 from third_party.demucs.models.pretrained import get_model_from_yaml
 import re
 import librosa
+
+from codeclm.utils.torch_device import (
+    autocast_lm_fp16,
+    cuda_free_memory_gb,
+    empty_cached_mem,
+    get_preferred_inference_device,
+)
 
 auto_prompt_type = ['Pop', 'Latin', 'Rock', 'Electronic', 'Metal', 'Country', 'R&B/Soul', 'Ballad', 'Jazz', 'World', 'Hip-Hop', 'Funk', 'Soundtrack','Auto']
 
@@ -46,6 +52,8 @@ class Separator:
     def __init__(self, dm_model_path='third_party/demucs/ckpt/htdemucs.pth', dm_config_path='third_party/demucs/ckpt/htdemucs.yaml', gpu_id=0) -> None:
         if torch.cuda.is_available() and gpu_id < torch.cuda.device_count():
             self.device = torch.device(f"cuda:{gpu_id}")
+        elif getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available():
+            self.device = torch.device("mps")
         else:
             self.device = torch.device("cpu")
         self.demucs_model = self.init_demucs_model(dm_model_path, dm_config_path)
@@ -107,7 +115,9 @@ def parse_args():
                       help='Whether to use low memory mode (default: False)')
     return parser.parse_args()
 
-def generate(args, version = 'v1'):
+def generate(args, version = 'v1', device=None):
+    if device is None:
+        device = get_preferred_inference_device()
     torch.set_num_threads(1)
     ckpt_path = args.ckpt_path
     input_jsonl = args.input_jsonl
@@ -124,8 +134,8 @@ def generate(args, version = 'v1'):
 
     separator = Separator()
     auto_prompt = torch.load('tools/new_auto_prompt.pt')
-    audio_tokenizer = builders.get_audio_tokenizer_model(cfg.audio_tokenizer_checkpoint, cfg)
-    audio_tokenizer = audio_tokenizer.eval().cuda()
+    audio_tokenizer = builders.get_audio_tokenizer_model(cfg.audio_tokenizer_checkpoint, cfg, device=device)
+    audio_tokenizer = audio_tokenizer.eval().to(device)
     with open(input_jsonl, "r") as fp:
         lines = fp.readlines()
 
@@ -168,7 +178,7 @@ def generate(args, version = 'v1'):
             vocal_wav = vocal_wav
             bgm_wav = bgm_wav
             with torch.no_grad():
-                pmt_wav, _ = audio_tokenizer.encode(pmt_wav.cuda())
+                pmt_wav, _ = audio_tokenizer.encode(pmt_wav.to(device))
             melody_is_wav = False
         elif "auto_prompt_audio_type" in item:
             assert item["auto_prompt_audio_type"] in auto_prompt_type, f"auto_prompt_audio_type {item['auto_prompt_audio_type']} not found"
@@ -194,36 +204,37 @@ def generate(args, version = 'v1'):
     del audio_tokenizer
     del separator
 
-    torch.cuda.empty_cache()
+    empty_cached_mem(device)
 
     if "audio_tokenizer_checkpoint_sep" in cfg.keys():
-        seperate_tokenizer = builders.get_audio_tokenizer_model(cfg.audio_tokenizer_checkpoint_sep, cfg) 
+        seperate_tokenizer = builders.get_audio_tokenizer_model(cfg.audio_tokenizer_checkpoint_sep, cfg, device=device)
     else:
         seperate_tokenizer = None
     
     if seperate_tokenizer is not None:
-        seperate_tokenizer = seperate_tokenizer.eval().cuda()
+        seperate_tokenizer = seperate_tokenizer.eval().to(device)
 
     for item in new_items:
         if "prompt_audio_path" in item:
             with torch.no_grad():
-                vocal_wav, bgm_wav = seperate_tokenizer.encode(item['vocal_wav'].cuda(), item['bgm_wav'].cuda())
+                vocal_wav, bgm_wav = seperate_tokenizer.encode(item['vocal_wav'].to(device), item['bgm_wav'].to(device))
             item['vocal_wav'] = vocal_wav
             item['bgm_wav'] = bgm_wav
 
-    torch.cuda.empty_cache()
+    empty_cached_mem(device)
     audiolm = builders.get_lm_model(cfg, version=version)
     checkpoint = torch.load(ckpt_path, map_location='cpu')
     audiolm_state_dict = {k.replace('audiolm.', ''): v for k, v in checkpoint.items() if k.startswith('audiolm')}
     audiolm.load_state_dict(audiolm_state_dict, strict=False)
     audiolm = audiolm.eval()
-    audiolm = audiolm.cuda().to(torch.float16)
+    audiolm = audiolm.to(device).to(torch.float16)
 
     model = CodecLM(name = "tmp",
         lm = audiolm,
         audiotokenizer = None,
         max_duration = max_duration,
         seperate_tokenizer = seperate_tokenizer,
+        device=device,
     )
 
     cfg_coef = 1.5 #25
@@ -265,7 +276,7 @@ def generate(args, version = 'v1'):
             'melody_is_wav': melody_is_wav,
         }
         start_time = time.time()
-        with torch.autocast(device_type="cuda", dtype=torch.float16):
+        with autocast_lm_fp16(device):
             with torch.no_grad():
                 tokens = model.generate(**generate_inp, return_tokens=True)
         mid_time = time.time()
@@ -311,7 +322,9 @@ def generate(args, version = 'v1'):
         for item in new_items:
             fw.writelines(json.dumps(item, ensure_ascii=False)+"\n")
 
-def generate_lowmem(args, version = 'v1'):
+def generate_lowmem(args, version = 'v1', device=None):
+    if device is None:
+        device = get_preferred_inference_device()
     torch.set_num_threads(1)
     ckpt_path = args.ckpt_path
     input_jsonl = args.input_jsonl
@@ -335,8 +348,8 @@ def generate_lowmem(args, version = 'v1'):
             break
     if use_audio_tokenizer:
         separator = Separator()
-        audio_tokenizer = builders.get_audio_tokenizer_model(cfg.audio_tokenizer_checkpoint, cfg)
-        audio_tokenizer = audio_tokenizer.eval().cuda()
+        audio_tokenizer = builders.get_audio_tokenizer_model(cfg.audio_tokenizer_checkpoint, cfg, device=device)
+        audio_tokenizer = audio_tokenizer.eval().to(device)
     auto_prompt = torch.load('tools/new_auto_prompt.pt')
     new_items = []
     for line in lines:
@@ -373,7 +386,7 @@ def generate_lowmem(args, version = 'v1'):
             if type(bgm_wav) == list:
                 bgm_wav = torch.stack(bgm_wav, dim=0)
             with torch.no_grad():
-                pmt_wav, _ = audio_tokenizer.encode(pmt_wav.cuda())
+                pmt_wav, _ = audio_tokenizer.encode(pmt_wav.to(device))
             melody_is_wav = False
         elif "auto_prompt_audio_type" in item:
             assert item["auto_prompt_audio_type"] in auto_prompt_type, f"auto_prompt_audio_type {item['auto_prompt_audio_type']} not found"
@@ -400,27 +413,27 @@ def generate_lowmem(args, version = 'v1'):
         del audio_tokenizer
         del separator
 
-    torch.cuda.empty_cache()
+    empty_cached_mem(device)
     
     if "audio_tokenizer_checkpoint_sep" in cfg.keys() and use_audio_tokenizer:
-        seperate_tokenizer = builders.get_audio_tokenizer_model(cfg.audio_tokenizer_checkpoint_sep, cfg) 
+        seperate_tokenizer = builders.get_audio_tokenizer_model(cfg.audio_tokenizer_checkpoint_sep, cfg, device=device)
     else:
         seperate_tokenizer = None
     
     if seperate_tokenizer is not None:
-        seperate_tokenizer = seperate_tokenizer.eval().cuda()
+        seperate_tokenizer = seperate_tokenizer.eval().to(device)
 
     for item in new_items:
         if "prompt_audio_path" in item:
             with torch.no_grad():
-                vocal_wav, bgm_wav = seperate_tokenizer.encode(item['vocal_wav'].cuda(), item['bgm_wav'].cuda())
+                vocal_wav, bgm_wav = seperate_tokenizer.encode(item['vocal_wav'].to(device), item['bgm_wav'].to(device))
             item['vocal_wav'] = vocal_wav
             item['bgm_wav'] = bgm_wav
 
     if use_audio_tokenizer:
         del seperate_tokenizer
 
-    torch.cuda.empty_cache()
+    empty_cached_mem(device)
 
     # Define model or load pretrained model
     audiolm = builders.get_lm_model(cfg, version=version)
@@ -430,6 +443,9 @@ def generate_lowmem(args, version = 'v1'):
     audiolm = audiolm.eval()
 
     offload_audiolm = True if 'offload' in cfg.keys() and 'audiolm' in cfg.offload else False
+    if offload_audiolm and device.type != 'cuda':
+        print("Layer offload (OffloadProfiler) requires CUDA; running without offload on this device.")
+        offload_audiolm = False
     if offload_audiolm:
         audiolm_offload_param = OffloadParamParse.parse_config(audiolm, cfg.offload.audiolm)
         audiolm_offload_param.show()
@@ -437,13 +453,14 @@ def generate_lowmem(args, version = 'v1'):
         offload_profiler.offload_layer(**(audiolm_offload_param.offload_layer_param_dict()))
         offload_profiler.clean_cache_wrapper(**(audiolm_offload_param.clean_cache_param_dict()))
     else:
-        audiolm = audiolm.cuda().to(torch.float16)
+        audiolm = audiolm.to(device).to(torch.float16)
 
     model = CodecLM(name = "tmp",
         lm = audiolm,
         audiotokenizer = None,
         max_duration = max_duration,
         seperate_tokenizer = None,
+        device=device,
     )
     
     cfg_coef = 1.5 #25
@@ -484,7 +501,7 @@ def generate_lowmem(args, version = 'v1'):
             'bgm_wavs': bgm_wav,
             'melody_is_wav': melody_is_wav,
         }
-        with torch.autocast(device_type="cuda", dtype=torch.float16):
+        with autocast_lm_fp16(device):
             with torch.no_grad():
                 tokens = model.generate(**generate_inp, return_tokens=True)
                 if offload_audiolm:
@@ -499,13 +516,13 @@ def generate_lowmem(args, version = 'v1'):
     del audiolm
     del checkpoint
     gc.collect()
-    torch.cuda.empty_cache()
+    empty_cached_mem(device)
 
     seperate_tokenizer = builders.get_audio_tokenizer_model_cpu(cfg.audio_tokenizer_checkpoint_sep, cfg)
-    device = "cuda:0"
-    seperate_tokenizer.model.device = device
+    dev_str = str(device)
+    seperate_tokenizer.model.device = dev_str
     seperate_tokenizer.model.vae = seperate_tokenizer.model.vae.to(device)
-    seperate_tokenizer.model.model.device = torch.device(device)
+    seperate_tokenizer.model.model.device = device
     seperate_tokenizer = seperate_tokenizer.eval()
 
     # offload_wav_tokenizer_diffusion =  True if 'offload' in cfg.keys() and 'wav_tokenizer_diffusion' in cfg.offload else False
@@ -524,6 +541,7 @@ def generate_lowmem(args, version = 'v1'):
         audiotokenizer = None,
         max_duration = max_duration,
         seperate_tokenizer = seperate_tokenizer,
+        device=device,
     )
 
     for item in new_items:
@@ -563,7 +581,7 @@ def generate_lowmem(args, version = 'v1'):
     
     if offload_wav_tokenizer_diffusion:
         sep_offload_profiler.stop()
-    torch.cuda.empty_cache()
+    empty_cached_mem(device)
     src_jsonl_name = os.path.split(input_jsonl)[-1]
     with open(f"{save_dir}/jsonl/{src_jsonl_name}.jsonl", "w", encoding='utf-8') as fw:
         for item in new_items:
@@ -579,47 +597,80 @@ if __name__ == "__main__":
     np.random.seed(int(time.time()))
     # 解析命令行参数
     args = parse_args()
-    if torch.cuda.is_available():
-        device = torch.cuda.current_device()
-        reserved = torch.cuda.memory_reserved(device)
-        total = torch.cuda.get_device_properties(device).total_memory
-        res_mem = (total - reserved) / 1024 / 1024 / 1024
-        print(f"reserved memory: {res_mem}GB")
+    infer_device = get_preferred_inference_device()
+    if infer_device.type == "cpu":
+        print("需要 NVIDIA CUDA 或 Apple Silicon（MPS）才能运行推理。")
+        sys.exit(1)
+    if infer_device.type == "mps" and args.use_flash_attn:
+        print("MPS 不支持 Flash Attention，已关闭该选项。")
+        args.use_flash_attn = False
 
-        model_name = args.ckpt_path.split("/")[-1].lower().replace('-', '_')
+    model_name = args.ckpt_path.rstrip("/").split("/")[-1].lower().replace('-', '_')
+
+    if infer_device.type == "cuda":
+        res_mem = cuda_free_memory_gb()
+        print(f"approx. free GPU memory: {res_mem:.2f} GB")
+
         if model_name == 'songgeneration_base' or model_name == 'songgeneration_base_new' or model_name == 'songgeneration_base_full':
             if res_mem > 24 and not args.low_mem:
                 print("use generate")
-                generate(args)
+                generate(args, device=infer_device)
             else:
                 from codeclm.utils.offload_profiler import OffloadProfiler, OffloadParamParse
                 print("use generate_lowmem")
-                generate_lowmem(args)
+                generate_lowmem(args, device=infer_device)
         elif model_name == 'songgeneration_large':
             if res_mem > 36 and not args.low_mem:
                 print("use generate")
-                generate(args)
-            else:                
-                print("use generate_lowmem")   
-                from codeclm.utils.offload_profiler import OffloadProfiler, OffloadParamParse
-                generate_lowmem(args)
-        elif model_name == 'songgeneration_v2_large':
-            if res_mem > 32 and not args.low_mem:
-                print("use generate")
-                generate(args, version = 'v2')
+                generate(args, device=infer_device)
             else:
                 print("use generate_lowmem")
                 from codeclm.utils.offload_profiler import OffloadProfiler, OffloadParamParse
-                generate_lowmem(args, version = 'v2')
+                generate_lowmem(args, device=infer_device)
+        elif model_name == 'songgeneration_v2_large':
+            if res_mem > 32 and not args.low_mem:
+                print("use generate")
+                generate(args, version='v2', device=infer_device)
+            else:
+                print("use generate_lowmem")
+                from codeclm.utils.offload_profiler import OffloadProfiler, OffloadParamParse
+                generate_lowmem(args, version='v2', device=infer_device)
         else:
             if not args.low_mem:
                 print('use generate')
-                generate(args, version = 'v2')
+                generate(args, version='v2', device=infer_device)
             else:
                 print('use generate_lowmem')
                 from codeclm.utils.offload_profiler import OffloadProfiler, OffloadParamParse
-                generate_lowmem(args, version = 'v2')
+                generate_lowmem(args, version='v2', device=infer_device)
     else:
-        print("CUDA is not available")
-        exit()
+        print(f"Using device: {infer_device}")
+        if model_name == 'songgeneration_base' or model_name == 'songgeneration_base_new' or model_name == 'songgeneration_base_full':
+            if args.low_mem:
+                print("use generate_lowmem")
+                generate_lowmem(args, device=infer_device)
+            else:
+                print("use generate")
+                generate(args, device=infer_device)
+        elif model_name == 'songgeneration_large':
+            if args.low_mem:
+                print("use generate_lowmem")
+                generate_lowmem(args, device=infer_device)
+            else:
+                print("use generate")
+                generate(args, device=infer_device)
+        elif model_name == 'songgeneration_v2_large':
+            if args.low_mem:
+                print("use generate_lowmem")
+                generate_lowmem(args, version='v2', device=infer_device)
+            else:
+                print("use generate")
+                generate(args, version='v2', device=infer_device)
+        else:
+            if args.low_mem:
+                print('use generate_lowmem')
+                generate_lowmem(args, version='v2', device=infer_device)
+            else:
+                print('use generate')
+                generate(args, version='v2', device=infer_device)
 
