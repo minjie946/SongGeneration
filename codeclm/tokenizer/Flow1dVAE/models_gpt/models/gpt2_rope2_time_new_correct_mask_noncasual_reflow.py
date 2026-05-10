@@ -128,7 +128,7 @@ class PixArtAlphaCombinedFlowEmbeddings(nn.Module):
         :return: an [N x dim] Tensor of positional embeddings.
         """
         half = self.flow_t_size // 2
-        freqs = torch.exp(-math.log(max_period) * torch.arange(start=0, end=half, device=timesteps.device) / half).type(timesteps.type())
+        freqs = torch.exp(-math.log(max_period) * torch.arange(start=0, end=half, device="cpu") / half).to(device=timesteps.device, dtype=timesteps.dtype)
         args = timesteps[:, None] * freqs[None] * scale
         embedding = torch.cat([torch.cos(args), torch.sin(args)], dim=-1)
         if self.flow_t_size % 2:
